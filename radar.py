@@ -23,7 +23,7 @@ TCG_FILE = ROOT / "tcgs.txt"
 STATE_FILE = ROOT / "state" / "seen.json"
 
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip()  # vuoto = scelta automatica
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 DAYS_AHEAD = int(os.environ.get("DAYS_AHEAD", "30"))  # finestra di uscita futura
@@ -49,7 +49,7 @@ Se non trovi nulla, rispondi []."""
 
 
 def today_jst() -> dt.date:
-    return (dt.datetime.utcnow() + dt.timedelta(hours=9)).date()
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=9)).date()
 
 
 def read_tcgs() -> list[str]:
@@ -83,8 +83,45 @@ def build_prompts(tcgs: list[str]) -> list[str]:
     return [f"{window}\n{a}\n{SCHEMA_HINT}" for a in angles]
 
 
+_model_cache: dict[str, str] = {}
+
+
+def pick_model() -> str:
+    """Modello da usare: GEMINI_MODEL se impostato, altrimenti il Flash piu' recente
+    disponibile per la chiave (preferendo le versioni stabili, escludendo lite/image/tts/live)."""
+    if GEMINI_MODEL:
+        return GEMINI_MODEL
+    if "m" in _model_cache:
+        return _model_cache["m"]
+    r = requests.get(
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        params={"pageSize": 200},
+        headers={"x-goog-api-key": GEMINI_KEY},
+        timeout=30,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Elenco modelli non disponibile: HTTP {r.status_code} {r.text[:200]}")
+    cands = []
+    for m in r.json().get("models", []):
+        name = m.get("name", "").removeprefix("models/")
+        if "generateContent" not in m.get("supportedGenerationMethods", []):
+            continue
+        if "flash" not in name or re.search(r"lite|image|tts|live|audio|embed|robotics|computer", name):
+            continue
+        ver = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+        stable = not re.search(r"preview|exp|latest", name)
+        cands.append((float(ver.group(1)) if ver else 0.0, stable, name))
+    if not cands:
+        raise RuntimeError("Nessun modello Flash disponibile per questa chiave")
+    cands.sort(reverse=True)
+    best = next((c for c in cands if c[1]), cands[0])
+    _model_cache["m"] = best[2]
+    print(f"Modello scelto automaticamente: {best[2]}")
+    return best[2]
+
+
 def call_gemini(prompt: str) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{pick_model()}:generateContent"
     body = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "tools": [{"google_search": {}}],
@@ -100,6 +137,8 @@ def call_gemini(prompt: str) -> str:
                 last = f"HTTP {r.status_code}: {r.text[:200]}"
                 time.sleep(15 * (attempt + 1))
                 continue
+            if 400 <= r.status_code < 500:  # errore definitivo: inutile riprovare
+                raise RuntimeError(f"Gemini HTTP {r.status_code}: {r.text[:300]}")
             r.raise_for_status()
             data = r.json()
             parts = data["candidates"][0]["content"]["parts"]
