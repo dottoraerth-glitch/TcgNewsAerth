@@ -1,0 +1,4 @@
+# Elenco dei TCG da cercare, uno per riga, in inglese (es. "Pokemon TCG").
+# Se non c'e' nessuna riga attiva, il sistema cerca in autonomia su qualsiasi TCG.
+# Le righe che iniziano con # sono commenti.
+
